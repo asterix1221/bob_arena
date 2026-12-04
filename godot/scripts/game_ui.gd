@@ -22,6 +22,10 @@ signal repl_flag_changed(key: String, on: bool) # включить/выключ�
 signal repl_preset_changed(preset: String)
 signal repl_overlay_changed(key: String, on: bool)
 signal repl_measure_requested
+signal servers_open_requested                    # ПР №7: открыть экран поиска серверов
+signal servers_search_requested(source: String, registry_addr: String)   # source: "registry" | "steam"
+signal servers_join_requested(index: int)
+signal servers_back_requested
 
 const NET_PRESETS := ["Без эмуляции", "100 мс, без потерь", "175±25 мс, 4% потерь"]
 const VSYNC_MODES := ["Выкл (меньше задержка)", "Вкл", "Адаптивная", "Mailbox (меньше задержка, без разрывов)"]
@@ -33,6 +37,13 @@ var result: Control
 var disconnected: Control
 var lab: Control                    # ПР №5: экран лаборатории репликации (панель настроек справа)
 var pause: Control
+var servers: Control                # ПР №7: экран поиска серверов (реестр / Steam)
+var servers_status: Label
+var servers_list: ItemList
+var servers_source_opt: OptionButton
+var servers_addr_edit: LineEdit
+var servers_find_btn: Button
+var servers_join_btn: Button
 var countdown_label: Label
 var net_graph: NetGraph
 var enc_opt: OptionButton                 # ПР №6: выбор шифрования в меню
@@ -92,6 +103,7 @@ func _ready() -> void:
 	_build_disconnected(root)
 	_build_pause(root)
 	_build_lab(root)
+	_build_servers(root)
 	root.move_child(net_graph, -1)      # net_graph поверх всех экранов
 	show_only("menu")
 
@@ -217,6 +229,10 @@ func _build_menu(root: Control) -> void:
 	join_btn.pressed.connect(func() -> void: join_requested.emit(name_edit.text, selected_color, ip_edit.text.strip_edges(), int(port_edit.text)))
 	jrow.add_child(join_btn)
 	vb.add_child(jrow)
+	var find_btn := _button("Найти сервер: реестр / Steam (ПР №7)", Color("2f6f7d"))
+	find_btn.add_theme_font_size_override("font_size", 15)
+	find_btn.pressed.connect(func() -> void: servers_open_requested.emit())
+	vb.add_child(find_btn)
 	vb.add_child(HSeparator.new())
 	var srow := HBoxContainer.new()
 	srow.add_theme_constant_override("separation", 8)
@@ -338,6 +354,99 @@ func _select_color(i: int) -> void:
 
 func set_menu_message(text: String) -> void:
 	menu_msg.text = text
+
+
+# ------------------------------------------------------------------ ПР №7: поиск серверов
+
+## Экран только отображает состояние SessionService (Idle/Searching/ResultsReady/Joining/InGame/Error) и испускает сигналы;
+## сетевой логики здесь нет. Прямое подключение по IP остаётся в главном меню и считается диагностическим.
+func _build_servers(root: Control) -> void:
+	servers = _screen(root, 0.78)
+	var vb := _centered_panel(servers, 640)
+	var title := _label("ПОИСК СЕРВЕРОВ", 34, Color("ffd24a"))
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(title)
+	var src := HBoxContainer.new()
+	src.add_theme_constant_override("separation", 8)
+	src.add_child(_label("Источник:", 14))
+	servers_source_opt = OptionButton.new()
+	servers_source_opt.add_item("Реестр серверов (UDP)")
+	servers_source_opt.add_item("Steam (GodotSteam)")
+	servers_source_opt.focus_mode = Control.FOCUS_NONE
+	src.add_child(servers_source_opt)
+	servers_addr_edit = LineEdit.new()
+	servers_addr_edit.text = "127.0.0.1:24690"
+	servers_addr_edit.placeholder_text = "адрес реестра host:port"
+	servers_addr_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	src.add_child(servers_addr_edit)
+	servers_source_opt.item_selected.connect(func(i: int) -> void: servers_addr_edit.visible = i == 0)
+	vb.add_child(src)
+	servers_status = _label("Нажмите «Найти».", 15, Color(0.75, 0.8, 0.9))
+	servers_status.autowrap_mode = TextServer.AUTOWRAP_WORD
+	vb.add_child(servers_status)
+	servers_list = ItemList.new()
+	servers_list.custom_minimum_size = Vector2(0, 170)
+	servers_list.focus_mode = Control.FOCUS_NONE
+	servers_list.add_theme_font_size_override("font_size", 15)
+	servers_list.item_selected.connect(func(_i: int) -> void: _servers_buttons(false))
+	servers_list.item_activated.connect(func(i: int) -> void: servers_join_requested.emit(i))
+	vb.add_child(servers_list)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	servers_find_btn = _button("Найти", Color("3b5ea8"))
+	servers_find_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	servers_find_btn.pressed.connect(func() -> void: servers_search_requested.emit("registry" if servers_source_opt.selected == 0 else "steam", servers_addr_edit.text.strip_edges()))
+	row.add_child(servers_find_btn)
+	servers_join_btn = _button("Подключиться", Color("2f7d4f"))
+	servers_join_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	servers_join_btn.disabled = true
+	servers_join_btn.pressed.connect(func() -> void:
+		var sel := servers_list.get_selected_items()
+		if not sel.is_empty():
+			servers_join_requested.emit(sel[0]))
+	row.add_child(servers_join_btn)
+	var back := _button("Назад", Color("5a2f3a"))
+	back.pressed.connect(func() -> void: servers_back_requested.emit())
+	row.add_child(back)
+	vb.add_child(row)
+	var note := _label("Строка вида: название — карта/режим — игроки — фаза. Серверы с идущим матчем или без мест недоступны для входа.\nПрямое подключение по IP (диагностика) — в главном меню.", 12, Color(0.65, 0.7, 0.8))
+	note.autowrap_mode = TextServer.AUTOWRAP_WORD
+	vb.add_child(note)
+
+
+func _servers_buttons(busy: bool) -> void:
+	servers_find_btn.disabled = busy
+	var sel := servers_list.get_selected_items()
+	var ok := false
+	if not busy and not sel.is_empty():
+		ok = not servers_list.is_item_disabled(sel[0])
+	servers_join_btn.disabled = not ok
+
+
+## Состояние сервиса -> подпись и доступность кнопок (во время запроса «Найти»/«Подключиться» неактивны — повторное нажатие невозможно).
+func set_servers_state(state: int, text: String) -> void:
+	var color := Color(0.75, 0.8, 0.9)
+	match state:
+		SessionService.ERROR:
+			color = Color("ff8a80")
+		SessionService.IN_GAME, SessionService.RESULTS_READY:
+			color = Color("9fe870")
+	servers_status.text = "[%s] %s" % [SessionService.NAMES[state], text] if text != "" else "[%s]" % SessionService.NAMES[state]
+	servers_status.add_theme_color_override("font_color", color)
+	_servers_buttons(state == SessionService.SEARCHING or state == SessionService.JOINING)
+
+
+func set_servers(results: Array) -> void:
+	servers_list.clear()
+	for r in results:
+		var m: Dictionary = r.get("meta", {})
+		var line := "%s — %s/%s — %s/%s — %s" % [r.get("name", "?"), m.get(SessionKeys.MAP_NAME, "?"), m.get(SessionKeys.GAME_MODE, "?"),
+			m.get(SessionKeys.PLAYERS, "?"), m.get(SessionKeys.MAX_PLAYERS, "?"), m.get(SessionKeys.PHASE, "?")]
+		var i := servers_list.add_item(line)
+		if not r.get("joinable", true):
+			servers_list.set_item_disabled(i, true)
+			servers_list.set_item_custom_fg_color(i, Color(0.5, 0.52, 0.6))
+	_servers_buttons(false)
 
 
 # ------------------------------------------------------------------ лобби
@@ -598,6 +707,7 @@ func show_only(which: String) -> void:
 	disconnected.visible = which == "disconnected"
 	pause.visible = which == "pause"
 	lab.visible = which == "lab"
+	servers.visible = which == "servers"
 	hud.visible = which in ["game", "pause", "result"]
 
 

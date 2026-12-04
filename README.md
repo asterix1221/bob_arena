@@ -1107,3 +1107,125 @@ git push -u origin feature/encryption             # затем Pull Request в m
 6. **RTO после handshake маленький** (RTT ≈ 0 → RTO ≈ 100 мс), поэтому шесть попыток надёжного пакета заканчиваются за ~0,5 с. Тест подмены сначала «портил» пакеты дольше и получал «не доставлено»; теперь порча длится 250 мс, и видно, что повтор доставляет.
 7. **Проверка скрипта PowerShell ловит то, чего не ловит разбор:** `"$bin`tests_app"` — обратная кавёчка + `t` = символ табуляции (путь ломался); `-WindowStyle` не поддерживается `Start-Process` на Linux (на Windows работает). Исправлено прогоном `run_pr6_checks.ps1` под pwsh.
 8. Ошибка внутри тестовой функции GDScript по-прежнему не считается провалом (см. ПР №5, п. 4): в первом прогоне тест `t_attacks` падал скриптовой ошибкой — повторный вызов `open()` вместо сохранённого результата; поймано проверкой `SCRIPT ERROR`.
+
+# Практическая работа №7 — выделенный сервер, Docker/VM и сессии Steam (в игре на Godot 4)
+
+Условие (PDF «Развёртывание выделенного сервера и интеграция Steam»): серверный Linux-билд в Docker-контейнере на VM, не менее двух клиентов из внешней сети,
+жизненный цикл сессии Steam (создание, поиск, присоединение, выход, уничтожение), метаданные и обработка ошибок, Steam Sockets. Условие написано под Unreal Engine; с преподавателем договорились делать **в Godot**,
+поэтому термины соотнесены так: Server Target + cooking + packaging → пресет экспорта «Linux Dedicated Server» + release-шаблон; NetDriver → `Link` (`UdpLink`); `IOnlineSession` + делегаты → `SessionBackend` + сигналы;
+`UGameInstanceSubsystem` → `SessionService`. Подробности и «терминологический минимум» для защиты — `docs/Steam_Integration.md` и `docs/Deployment.md`.
+
+## Как условие разбито на подзадачи
+
+| № | Требование PDF | Что сделано | Где и чем проверено |
+|---|---|---|---|
+| 1 | 4.1: Server Target, карта/режим, сборка + cooking + packaging, скрипт сборки в репозитории | `godot/export_presets.cfg` (пресет «Linux Dedicated Server», режим dedicated server); `deploy/build_server.ps1` и `.sh`: шаблоны с проверкой SHA-512 → `build_pr7/server/` | сборка проверена на Linux (Godot 4.7.2); билд из `--export-release`, а не «редактор с `-server`» |
+| 2 | 4.1: запуск без клиента, лог загрузки, два клиента, авторитетное действие, выход одного клиента | `DedicatedServer` (`--dedicated`): нет локального игрока, лобби → матч по таймеру, возврат в лобби | журнал «локального игрока нет»; `tools/pr7_e2e.sh`: два игрока играют, удар/падение считает сервер, один выходит — сервер и второй живы |
+| 3 | 4.2: Dockerfile, compose, `.dockerignore`, не root, порт `-p …/udp`, логи, `restart`, тест аварии, остановка, порты | `deploy/Dockerfile`, `deploy/compose.yaml`, `.dockerignore`, `deploy/entrypoint.sh` (SIGTERM → stop-файл → штатная остановка), healthcheck | `tools/pr7_docker_check.sh` / `run_pr7_checks.ps1 -Docker`: uid ≠ 0, `docker logs`, RestartCount 0→1 после убийства процесса, `docker stop` с кодом 0 |
+| 4 | 4.2: открытые порты, SSH, облачные правила | `docs/Deployment.md`, раздел 5; `deploy/vm_setup.sh` (ufw); оговорка про обход ufw Docker-ом | **VM не поднималась** — проверка на VM по инструкции (раздел 6 документа) |
+| 5 | 4.2: проверка игровым подключением, не ping/TCP | режим `--probe=ip:port` (Hello → Welcome → состав), `deploy/check_server.ps1` | probe локально и к контейнеру; **из внешней сети — вручную** |
+| 6 | 4.3 п. 1–9: Steam/Session Interface, создать/найти/присоединиться/выйти/уничтожить, повторный поиск | `SessionBackend`, `SteamBackend`, `RegistryBackend`, `SessionService`, экран «Поиск серверов» в меню | `run_session_tests` (18), `run_app_session_tests`; e2e с реальным UDP |
+| 7 | 4.3: dedicated-параметры, не LAN, регистрация после готовности сети, без PlayerController | `DedicatedServer` публикует сессию после старта сети; Steam-ветка: `serverInitEx`, `setDedicatedServer`, `logOnAnonymous`, `setAdvertiseServerActive` | только на двойнике `FakeSteam`; **со Steam не запускалось** |
+| 8 | Часть D: метаданные, состояния Idle…InGame/Error, ошибки, тайм-аут ≠ отмена, делегаты | `SessionKeys` (PROJECT_TAG, BUILD_ID, MAP_NAME, GAME_MODE, MAX_PLAYERS + PLAYERS, PHASE, ENCRYPT), `SessionService`, клиентская перепроверка фильтров | 8 тестов сервиса: нет результатов, недоступно, callback, заполнена/исчезла, тайм-аут + поздний ответ, повторное нажатие, делегаты |
+| 9 | Без жёсткого IP за кнопкой поиска; диагностический IP отдельно | «Найти сервер» ищет через бэкенд; прямой ip:port остаётся отдельной кнопкой «Подключиться» в меню | `run_app_session_tests` |
+| 10 | 4.4: Steam Sockets, NetDriver, direct/relay | **Не включались.** Транспорт — UDP (`UdpLink`); формулировка для отчёта и точка расширения — `docs/Steam_Integration.md`, раздел 8 | — |
+| 11 | 4.5: игровая функциональность, валидация клиента | `GameHost` не менялся; список того, что сервер не принимает на доверии, — `docs/Deployment.md`, раздел 8 | тесты ПР №4–6 зелёные, e2e |
+| 12 | Результат в GitVerse | команды ниже (в архиве `.git` не менялся) | — |
+
+## Что добавлено (структура)
+
+```
+godot/export_presets.cfg                      пресет «Linux Dedicated Server»
+godot/scripts/session/                        session_keys, session_backend (интерфейс), session_service (конечный автомат клиента),
+                                              registry_server / registry_backend (UDP-реестр), steam_backend (GodotSteam)
+godot/scripts/server/                         server_config, dedicated_server, registry_runner, headless_player (--probe / --player / --player-find)
+godot/scripts/app.gd, game_ui.gd              режимы запуска --dedicated / --registry-server / --probe / --player*, экран «Поиск серверов» (меню)
+godot/tests/                                  run_session_tests (18), run_dedicated_tests (6), run_app_session_tests (1), fake_steam.gd
+deploy/                                       Dockerfile, compose.yaml, entrypoint.sh, build_server.ps1/.sh, check_server.ps1, vm_setup.sh
+.dockerignore, .gitattributes                 контекст сборки образа; LF для файлов, исполняемых в Linux
+tools/pr7_e2e.sh, pr7_docker_check.sh         сквозные проверки на реальных процессах и в Docker (Linux/WSL)
+run_pr7_checks.ps1                            всё одним запуском (Windows, PowerShell 7); -Docker — ещё и контейнер
+docs/Deployment.md, Steam_Integration.md      развёртывание, порты, проверка; сессии, Steam, терминология, чек-лист
+docs/pr7_runs/                                журналы реальных прогонов; docs/game_shots/pr7_*.png — экран поиска серверов
+```
+
+## Как это работает
+
+- **Сервер без игрока.** `GameHost` (тот же, что у хоста-игрока) создаётся без `add_local_player`; за «кнопку Старт» отвечают таймеры `DedicatedServer`: при ≥ `min-players` через `lobby-wait` секунд — матч, после раунда через `result-wait` — лобби.
+- **Три профиля поиска.** (а) IP — диагностика; (б) UDP-реестр серверов — замена мастер-сервера Steam: сервер шлёт `reg` раз в 5 с, запись живёт 15 с, клиент делает `find` и `join`; (в) Steam — `SteamBackend` (GameServer API для сервера, список серверов для клиента). Реестр понадобился, потому что без Steam нельзя проверить поиск/вход на настоящих сокетах.
+- **Состояния клиента:** `Idle → Searching → ResultsReady → Joining → InGame`, из любого — `Error`. У каждого запроса свой номер, поздний ответ игнорируется; тайм-аут интерфейса и **отмена** запроса — разные вещи; делегаты подключаются один раз и снимаются в `dispose()`. `join_completed` ещё не «в игре»: до Welcome сервера состояние остаётся Joining.
+- **Штатная остановка.** Godot 4.7.2 по SIGTERM умирает мгновенно, без закрытия окна, поэтому `entrypoint.sh` ловит SIGTERM и создаёт stop-файл; сервер рассылает игрокам LEAVE, уничтожает сессию, закрывает порт и выходит с кодом 0 (`docker stop` — доли секунды).
+- **Журнал контейнера.** Godot буферизует stdout блоками, если вывод не в терминал; `stdbuf -oL` в entrypoint делает `docker logs` живым.
+
+## Результат (прогоны при подготовке: Linux, Godot 4.7.2; журналы — `docs/pr7_runs/`)
+
+| Проверка | Итог |
+|---|---|
+| Модульные тесты Godot (12 наборов) | 0 провалов; новые: session 18, dedicated 6, app_session 1 |
+| `tools/pr7_e2e.sh` (упакованный билд, реестр, 2 игрока) | probe OK; Алиса и Боб нашли сервер, Боб вышел через 6 с, сервер и Алиса продолжили; матч, раунд, штатная остановка кодом 0, сессия уничтожена с подтверждением; перезапуск и повторный вход; запись упавшего сервера (`kill -9`) исчезла по TTL |
+| Docker (`tools/pr7_docker_check.sh`) | не root (uid 10001), `docker logs` без ошибок, healthcheck healthy, probe OK, после убийства процесса RestartCount 0→1 и сервер снова отвечает, `docker stop` код 0 за доли секунды, после stop не перезапускается |
+| `run_pr7_checks.ps1 -Docker` (pwsh 7.4 на Linux) | все проверки пройдены |
+
+## Требования и запуск (Windows 11, PowerShell 7)
+
+Нужны Godot 4.7.2 и Docker Desktop (Linux-контейнеры); для сборки серверного билда — интернет (шаблоны экспорта ≈1.3 ГБ, один раз). Кириллица: консоль переведена в UTF-8 внутри скриптов; имена игроков в скриптах без пробелов.
+
+```powershell
+$g = "C:\Godot\Godot_v4.7.2-stable_win64_console.exe"
+.\run_pr7_checks.ps1 -Godot $g                 # тесты + реальные процессы (реестр, выделенный сервер, игроки)
+.\run_pr7_checks.ps1 -Godot $g -Docker         # + серверный билд, образ, контейнер с -p 24680:24680/udp, авария, stop
+.\deploy\build_server.ps1 -Godot $g            # только билд сервера: build_pr7\server
+
+# вручную (три окна): реестр, сервер, игра
+& $g --headless --path godot -- --registry-server --port=24690
+& $g --headless --path godot -- --dedicated --session=registry --registry=127.0.0.1:24690 --name=Арена-1 --stop-file=C:\temp\bob_stop
+& $g --path godot                              # меню → «Найти сервер: реестр / Steam» → Найти → Подключиться
+# проверка сервера игровым подключением (с другой сети — для внешнего доступа):
+.\deploy\check_server.ps1 -Godot $g -Server 203.0.113.10:24680
+```
+Docker вручную: `docker build -f deploy/Dockerfile -t bob-arena-server:pr7 .`, затем `docker run -d --name bob-arena-server --restart unless-stopped -p 24680:24680/udp bob-arena-server:pr7`, `docker logs -f bob-arena-server`, `docker stop bob-arena-server` (или `docker compose -f deploy/compose.yaml up -d --build`).
+На Linux/WSL: `./deploy/build_server.sh`, `./tools/pr7_e2e.sh`, `./tools/pr7_docker_check.sh` (`NET=host` — для окружений без сети-моста).
+VM: `ADMIN_IP=<ваш IP> ./deploy/vm_setup.sh`, дальше — `docs/Deployment.md`, разделы 4–6.
+
+## Тесты
+
+```powershell
+.\run_godot_demo.ps1 -Godot $g -Role Tests      # ожидается: net 20, game 26, game_net 13, pred 10, view 5, app 5, udp 2, repl 23, crypto 21, session 18, dedicated 6, app_session 1 — всё «0 провалено»
+```
+`run_session_tests.gd`: ключи и клиентская отбраковка; реестр (reg/find/join/unreg, фильтры, TTL, мусор, лимиты, размер ответа); конечный автомат (полный цикл и повторный поиск, нет результатов/недоступно/не удалось начать/неуспешный callback,
+повторное нажатие, тайм-аут + поздний ответ, ошибки присоединения, сбой перехода, делегаты не накапливаются, чужие проекты/сборки); реестр по реальному UDP (публикация, поиск, вход, уничтожение, недоступный реестр, перерегистрация после рестарта реестра);
+Steam на двойнике (без GodotSteam → «недоступно», публикация, теги, отказ `serverInit`, другая версия GodotSteam, клиентский поиск).
+`run_dedicated_tests.gd`: настройки, занятый порт, сервер без локального игрока с двумя клиентами (автостарт, удар, выход клиента, возврат в лобби), штатная остановка, сессия в реестре, шифрование ПР №6.
+
+## Git-workflow (ветка/PR)
+
+```powershell
+git switch main                                   # либо ветка с ПР №6, если она ещё не слита
+git switch -c feature/dedicated-server
+git add deploy godot/scripts godot/tests godot/export_presets.cfg tools/pr7_e2e.sh tools/pr7_docker_check.sh tools/godot_check.sh
+git add docs/Deployment.md docs/Steam_Integration.md docs/pr7_runs docs/game_shots README.md run_pr7_checks.ps1 run_godot_demo.ps1 .dockerignore .gitattributes .gitignore
+git commit -m "ПР №7: выделенный сервер на Godot, Docker/VM, сессии (реестр + Steam-адаптер), проверки"
+git push -u origin feature/dedicated-server       # затем Pull Request в main (GitVerse / GitHub)
+```
+Каталог `build_pr7/` в `.gitignore` (бинарник сервера ≈70 МБ пересобирается `deploy/build_server.*`). `.gitattributes` держит LF у `deploy/*.sh`, Dockerfile и compose: иначе при checkout на Windows `#!/bin/sh^M` не найдётся в контейнере.
+
+## Известные ограничения и оговорки
+
+- **Steam не проверен на живом Steam.** `SteamBackend` написан по документации Steamworks/GodotSteam и проверен на двойнике `FakeSteam` (логика, теги, ошибки); совпадение имён методов/сигналов с вашей версией GodotSteam и работа dedicated-публикации с App ID 480 нужно подтвердить по чек-листу (`docs/Steam_Integration.md`, раздел 7). Поиск в Steam целиком фильтруется на клиенте.
+- **Steam Sockets не включались**, использование relay не подтверждено — в проекте обычный UDP. Для отчёта: «Steam Sockets не включён; транспорт — UDP напрямую; использование Steam Datagram Relay не подтверждено».
+- **VM и внешняя сеть не проверялись.** Проверено на локальной машине и в локальном Docker. Базовый образ в среде разработки был подменён (не было Docker Hub), контейнер запускался с `--network=host`: публикацию `-p` проверит ваш запуск `run_pr7_checks.ps1 -Docker`.
+- **Реестр — учебный**: серверы не аутентифицируются, ответ `list` больше запроса (лимиты смягчают, не устраняют). В продакшене — Steam или подписанные записи.
+- **Войти можно только в лобби**: так устроен `GameHost` (вход во время матча отвечает «нет мест»); в списке такие серверы помечены, повторный вход — после возврата в лобби.
+- Докер-`HEALTHCHECK` проверяет, что главный цикл жив, а не доступность по сети; доступность — игровым подключением (`--probe`).
+- Не относящееся к ПР №7, но замеченное: `tools/godot_check.sh` и другие старые `.sh` в архиве имеют окончания CRLF и под bash падают (`set: pipefail\r`); не менял — `.gitattributes` закрывает только новые файлы.
+
+## Баги и нюансы, найденные в процессе разработки ПР №7
+
+1. **SIGTERM убивает Godot без `NOTIFICATION_WM_CLOSE_REQUEST`** (проверено на 4.7.2 headless; SIGINT не обрабатывается вовсе). Поэтому `docker stop` без доработки обрывал бы сервер, не уничтожив сессию. Решение — `entrypoint.sh` + stop-файл.
+2. **Вывод в `docker logs` пуст до завершения процесса:** при выводе не в терминал Godot буферизует stdout. Решение — `stdbuf -oL`. При `kill -9` буфер терялся бы целиком (так в первом прогоне журнал содержал одно слово «Killed»).
+3. **Ошибки запуска в логе контейнера:** у пользователя без домашнего каталога Godot пытался создать каталог данных. Решение — `HOME` и `XDG_DATA_HOME` в `/tmp` (и `tmpfs /tmp` в compose, в том числе для реестра).
+4. **`--path godot` меняет текущий каталог**, поэтому относительный путь к stop-файлу сервер не находил; в скриптах пути абсолютные.
+5. **Тест аварии убивал сам себя:** `kill` по шаблону «BobArenaServer» в `docker exec sh -c` задевал и собственную оболочку, где этот шаблон есть в командной строке. Исправлено шаблоном `[B]obArenaServer`.
+6. **`COPY --chmod` требует BuildKit**, `useradd --system --uid 10001` даёт предупреждение — оба убраны; `chmod` и `sed` для CRLF выполняются в `RUN`, поэтому билд, собранный на Windows (без бита исполнения), всё равно запускается.
+7. **`docker run` в PowerShell через `@splat` из одноэлементного массива** превращался в строку и ломал разбор аргументов («invalid reference format») — теперь явный `[string[]]` и массив аргументов.
+8. **Проверка скрипта PowerShell под pwsh** снова пригодилась (как в ПР №6): поймала абсолютный/относительный путь stop-файла и разбор аргументов `docker run`.

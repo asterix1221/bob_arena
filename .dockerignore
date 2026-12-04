@@ -1,0 +1,5 @@
+# ПР №7: контекст сборки образа — только готовый серверный билд (deploy/Dockerfile копирует build_pr7/server/).
+*
+!build_pr7/
+build_pr7/*
+!build_pr7/server/

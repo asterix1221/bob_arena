@@ -73,7 +73,7 @@ function Game-Args([string]$extra) {
 
 switch ($Role) {
     "Tests" {
-        $suites = @("run_net_tests", "run_game_tests", "run_game_net_tests", "run_pred_tests", "run_view_tests", "run_app_tests", "run_udp_tests", "run_repl_tests", "run_crypto_tests")
+        $suites = @("run_net_tests", "run_game_tests", "run_game_net_tests", "run_pred_tests", "run_view_tests", "run_app_tests", "run_udp_tests", "run_repl_tests", "run_crypto_tests", "run_session_tests", "run_dedicated_tests", "run_app_session_tests")
         $bad = 0
         foreach ($s in $suites) {
             $ErrorActionPreference = "Continue"

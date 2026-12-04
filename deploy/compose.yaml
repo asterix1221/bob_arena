@@ -1,0 +1,57 @@
+# ПР №7: запуск выделенного сервера (и, по желанию, реестра сессий) на VM.
+#   docker compose -f deploy/compose.yaml up -d --build          сервер
+#   docker compose -f deploy/compose.yaml --profile registry up -d --build     сервер + реестр на этой же VM
+#   docker compose -f deploy/compose.yaml logs -f server         журнал
+#   docker compose -f deploy/compose.yaml stop                   штатная остановка (stop_grace_period 10 с)
+# Перед первым запуском: ./deploy/build_server.sh (создаёт build_pr7/server). Контекст сборки — корень репозитория.
+name: bob-arena
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: bob-arena-server:pr7
+    container_name: bob-arena-server
+    restart: unless-stopped
+    stop_grace_period: 10s
+    ports:
+      - "${BOB_PORT:-24680}:${BOB_PORT:-24680}/udp"      # игровой UDP-порт: публикуется на VM (EXPOSE сам порт не открывает)
+    environment:
+      BOB_PORT: "${BOB_PORT:-24680}"
+      BOB_NAME: "${BOB_NAME:-Bob Arena DS}"
+      BOB_SESSION: "${BOB_SESSION:-none}"                # none | registry | steam
+      BOB_REGISTRY: "${BOB_REGISTRY:-}"                  # host:port реестра (для BOB_SESSION=registry)
+      BOB_PUBLIC_IP: "${BOB_PUBLIC_IP:-}"                # публичный IP VM: за NAT/Docker сервер сам его не знает
+      BOB_ENCRYPT: "${BOB_ENCRYPT:-0}"
+      BOB_MIN_PLAYERS: "${BOB_MIN_PLAYERS:-2}"
+    read_only: true                                      # корневая ФС только для чтения; пишем лишь в /tmp
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Реестр сессий — замена мастер-сервера Steam для проверки без Steam. Тот же образ, другой режим запуска.
+  registry:
+    profiles: ["registry"]
+    image: bob-arena-server:pr7
+    container_name: bob-arena-registry
+    restart: unless-stopped
+    stop_grace_period: 10s
+    entrypoint: ["/srv/bob/BobArenaServer.x86_64", "--headless", "--", "--registry-server", "--port=24690", "--trust-ip=1"]
+    ports:
+      - "24690:24690/udp"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

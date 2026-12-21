@@ -17,7 +17,7 @@ var ui: GameUI
 var view: ArenaView
 var screen := "menu"
 var mode := ""                      # "", "host", "client"
-var link: UdpLink
+var link: Link
 var vhub: LoopHub = null            # виртуальный сеанс (start_virtual): хаб, хост и ссылки
 var vhost: GameHost = null
 var vhost_link: LoopLink = null
@@ -45,6 +45,8 @@ var predict_dash := true            # ПР №4: рывок предсказыв
 var viz_mode := PredViz.GHOST       # визуализация предсказания (PredViz.*); F8
 var viz_flash_t0_ms := -1.0         # момент последней коррекции своего персонажа (красное кольцо)
 var viz_flash_pos := Vector2.ZERO
+var session: SessionService = null   # ПР №7: поиск и вход через реестр/Steam (жизненный цикл Idle..InGame/Error)
+var session_backend: SessionBackend = null
 var autoplay: ScenarioBrain = null   # сценарий ПР №4: вместо клавиатуры клиентом управляет скрипт
 var ticks_last_frame := 0
 var fps_smooth := 0.0
@@ -59,13 +61,24 @@ var _hist_timer := 0.0
 var _report := {}
 var _result_deadline := -1
 var _join_deadline := -1
+## ПР №7: связь из разных сетей. Прямое подключение пробуем DIRECT_TRY_MS, затем (если сессия допускает) идём через реле реестра.
+const DIRECT_TRY_MS := 2500
+var _join_relay := {}                # {host, port, key} реле реестра для текущего входа, пусто — реле нет
+var _join_relay_at := -1             # когда переключаться на реле (мс), -1 — не ждём
+var _join_name := ""
+var _join_color := 0
+var publisher: SessionPublisher = null   # хост опубликован в реестре (Listen Server + реле)
 var _countdown_hide_at := 0
 var _args := {}
 var _shots: Node = null
+var _via_session := false          # текущее подключение выполнено через поиск (а не по IP из меню)
+var _session_key := ""
 
 
 func _ready() -> void:
 	_parse_args()
+	if _run_headless_role():                   # ПР №7: серверные роли без окна и интерфейса
+		return
 	debug = _args.has("debug")
 	Input.use_accumulated_input = false        # событие -> тик без накопления за кадр (ниже задержка)
 	ui = GameUI.new()
@@ -76,7 +89,16 @@ func _ready() -> void:
 	move_child(view, 0)
 	ui.host_requested.connect(func(n: String, c: int, p: int) -> void: start_host(n, c, p, false))
 	ui.bot_requested.connect(func(n: String, c: int) -> void: start_host(n, c, _free_port(), true))
-	ui.join_requested.connect(start_join)
+	ui.join_requested.connect(func(n: String, c: int, ip: String, p: int) -> void:
+		_via_session = false                       # прямое подключение по IP — диагностический путь, не поиск
+		start_join(n, c, ip, p))
+	ui.servers_open_requested.connect(_open_servers)
+	ui.servers_host_requested.connect(func(n: String, c: int, reg: String) -> void: start_host(n, c, DEFAULT_PORT, false, reg))
+	ui.servers_search_requested.connect(_on_servers_search)
+	ui.servers_join_requested.connect(func(i: int) -> void:
+		if session != null:
+			session.join_index(i))
+	ui.servers_back_requested.connect(_close_servers)
 	ui.start_requested.connect(_on_start_pressed)
 	ui.leave_requested.connect(leave_to_menu)
 	ui.rematch_requested.connect(_on_rematch_pressed)
@@ -135,6 +157,33 @@ func _ready() -> void:
 		start_join(String(_args.get("name", "Игрок")), int(_args.get("color", 1)), String(_args["join"]), int(_args.get("port", DEFAULT_PORT)))
 
 
+## ПР №7: серверные роли (процесс без интерфейса): --dedicated (выделенный сервер; он же по умолчанию в билде с
+## feature-тегом dedicated_server), --registry-server (реестр), --probe/--player/--player-find (игрок без окна).
+## Возвращает true, если роль запущена (меню строить не нужно). Ошибка запуска — код возврата 2.
+func _run_headless_role() -> bool:
+	var role: Node = null
+	var ok := true
+	if _args.has("registry-server"):
+		role = RegistryRunner.new()
+		add_child(role)
+		ok = role.start(_args)
+	elif _args.has("probe") or _args.has("player") or _args.has("player-find"):
+		role = HeadlessPlayer.new()
+		add_child(role)
+		ok = role.start(_args)
+	elif _args.has("dedicated") or OS.has_feature("dedicated_server"):
+		role = DedicatedServer.new()
+		add_child(role)
+		ok = role.start(ServerConfig.from_sources(_args, OS.get_environment))
+	else:
+		return false
+	set_process(false)
+	set_process_input(false)
+	if not ok:
+		get_tree().quit(2)
+	return true
+
+
 func _parse_args() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--"):
@@ -148,14 +197,27 @@ func _free_port() -> int:
 	return DEFAULT_PORT + 1 + randi() % 300
 
 
-func start_host(player_name: String, color: int, port: int, with_bot: bool) -> void:
+func start_host(player_name: String, color: int, port: int, with_bot: bool, registry_addr: String = "") -> void:
 	_close_session()
-	link = UdpLink.new(1)
-	var err := link.listen(port)
+	var udp := UdpLink.new(1)
+	var err := udp.listen(port)
 	if err != OK:
 		ui.set_menu_message("Не удалось открыть порт %d (ошибка %d). Он занят?" % [port, err])
-		link = null
 		return
+	link = udp
+	var reg_backend: RegistryBackend = null
+	if registry_addr != "":
+		# Публикация в реестре + реле: игроки из других сетей (за NAT) войдут через реестр, свои — напрямую.
+		var hp := SessionKeys.parse_connect_string(registry_addr)
+		if hp.is_empty():
+			ui.set_menu_message("Неверный адрес реестра «%s» (нужен host:port)." % registry_addr)
+		else:
+			reg_backend = RegistryBackend.new(String(hp[0]), int(hp[1]))
+			if reg_backend.is_available():
+				link = MultiLink.new(udp, RelayLink.for_host(reg_backend.registry_ip, reg_backend.registry_port, reg_backend.session_key, reg_backend.session_secret))
+			else:
+				ui.set_menu_message("Реестр недоступен: %s. Игра создана без публикации." % reg_backend.unavailable_reason())
+				reg_backend = null
 	_apply_emulation(link)
 	net = NetNode.new(link)
 	net.encryption = encryption
@@ -168,6 +230,13 @@ func start_host(player_name: String, color: int, port: int, with_bot: bool) -> v
 	mode = "host"
 	if with_bot:
 		_spawn_bot(port, (color + 1) % GC.COLORS.size())
+	if reg_backend != null:
+		publisher = SessionPublisher.new(reg_backend, func() -> Dictionary:
+			return SessionKeys.make_info("%s (хост)" % _clean_name(player_name), port, host.slots.size() if host != null else 0, GC.MAX_PLAYERS, host.phase if host != null else GC.PHASE_LOBBY, encryption, true))
+		publisher.state_changed.connect(func(_s: String) -> void: _refresh_lobby())
+		host.roster_changed.connect(publisher.notify_changed)
+		host.phase_changed.connect(func(_p: int) -> void: publisher.notify_changed())
+		publisher.start()
 	_enter_lobby()
 
 
@@ -183,14 +252,92 @@ func _spawn_bot(port: int, color: int) -> void:
 	bots.append({"link": bl, "net": bn, "client": bc, "brain": BotBrain.new()})
 
 
-func start_join(player_name: String, color: int, ip: String, port: int) -> void:
+# ------------------------------------------------------------------ ПР №7: поиск серверов (SessionService)
+
+func _open_servers() -> void:
+	screen = "servers"
+	ui.show_only("servers")
+	if session != null:
+		ui.set_servers_state(session.state, session.status_text)
+		ui.set_servers(session.results)
+
+
+func _close_servers() -> void:
+	if session != null:
+		session.leave()
+	screen = "menu"
+	ui.show_only("menu")
+
+
+## Бэкенд создаётся при смене источника/адреса; делегаты старого сервиса снимаются (dispose), чтобы не накапливаться.
+func _ensure_session(source: String, addr: String) -> bool:
+	var key := "%s|%s" % [source, addr if source == "registry" else ""]
+	if session != null and _session_key == key:
+		return true
+	_drop_session()
+	var b: SessionBackend
+	if source == "steam":
+		b = SteamBackend.new("client")
+	else:
+		var hp := SessionKeys.parse_connect_string(addr)
+		if hp.is_empty():
+			ui.set_servers_state(SessionService.ERROR, "Неверный адрес реестра: нужен host:port.")
+			return false
+		b = RegistryBackend.new(String(hp[0]), int(hp[1]))
+	session_backend = b
+	session = SessionService.new(b)
+	session.state_changed.connect(ui.set_servers_state)
+	session.results_changed.connect(ui.set_servers)
+	session.travel_requested.connect(_on_session_travel)
+	_session_key = key
+	return true
+
+
+func _drop_session() -> void:
+	if session != null:
+		session.dispose()
+	if session_backend != null:
+		session_backend.shutdown()
+	session = null
+	session_backend = null
+	_session_key = ""
+
+
+func _on_servers_search(source: String, addr: String) -> void:
+	if _ensure_session(source, addr):
+		session.start_search()
+
+
+## JoinSession завершился, строка подключения получена: переходим на сервер (аналог ClientTravel). Шифрование берём из сессии.
+func _on_session_travel(ip: String, port: int, result: Dictionary) -> void:
+	encryption = str(result.get("meta", {}).get(SessionKeys.ENCRYPT, "0")) == "1"
+	ui.enc_opt.select(1 if encryption else 0)
+	var relay := {}
+	if str(result.get("meta", {}).get(SessionKeys.RELAY, "0")) == "1" and session_backend is RegistryBackend:
+		var rb: RegistryBackend = session_backend
+		relay = {"host": rb.registry_ip, "port": rb.registry_port, "key": str(result.get("id", ""))}
+	start_join(ui.name_edit.text, ui.selected_color, ip, port, relay)
+	_via_session = true
+
+
+## Сбой на пути к серверу (отказ, нет ответа): возвращаем на экран поиска с понятным сообщением, повторный поиск без перезапуска.
+func _session_join_failed(code: String, text: String) -> void:
 	_close_session()
-	link = UdpLink.new(1)
-	var err := link.connect_to(ip, port)
+	if session != null:
+		session.notify_failure(code, text)
+	_via_session = false
+	screen = "servers"
+	ui.show_only("servers")
+
+
+func start_join(player_name: String, color: int, ip: String, port: int, relay: Dictionary = {}) -> void:
+	_close_session()
+	var udp := UdpLink.new(1)
+	var err := udp.connect_to(ip, port)
 	if err != OK:
 		ui.set_menu_message("Не удалось создать сокет (ошибка %d)." % err)
-		link = null
 		return
+	link = udp
 	_apply_emulation(link)
 	net = NetNode.new(link)
 	net.encryption = encryption
@@ -199,8 +346,40 @@ func start_join(player_name: String, color: int, ip: String, port: int) -> void:
 	_attach_client()
 	mode = "client"
 	client.join(_clean_name(player_name), color)
-	_join_deadline = Time.get_ticks_msec() + 5000
-	ui.set_menu_message("Подключение к %s:%d …" % [ip, port])
+	_join_name = player_name
+	_join_color = color
+	_join_relay = relay
+	var now := Time.get_ticks_msec()
+	if relay.is_empty():
+		_join_relay_at = -1
+		_join_deadline = now + 5000
+		ui.set_menu_message("Подключение к %s:%d …" % [ip, port])
+	else:
+		_join_relay_at = now + DIRECT_TRY_MS          # прямое не ответило за DIRECT_TRY_MS — переключаемся на реле
+		_join_deadline = now + DIRECT_TRY_MS + 6000
+		ui.set_menu_message("Подключение к %s:%d (при неудаче — через реле реестра) …" % [ip, port])
+
+
+## Прямое соединение не установилось (типичная причина — NAT хоста): повторяем вход через реле реестра. Игровой протокол и шифрование
+## те же, меняется только канал под NetNode.
+func _switch_to_relay() -> void:
+	var relay := _join_relay
+	_join_relay_at = -1
+	if link != null:
+		link.close()
+	var rl := RelayLink.for_client(String(relay["host"]), int(relay["port"]), String(relay["key"]))
+	if not rl.is_open:
+		_on_disconnected("no_welcome")
+		return
+	link = rl
+	_apply_emulation(link)
+	net = NetNode.new(link)
+	net.encryption = encryption
+	net.add_peer(1)
+	client = GameClient.new(net, 1)
+	_attach_client()
+	client.join(_clean_name(_join_name), _join_color)
+	ui.set_menu_message("Прямое подключение не удалось — подключаюсь через реле реестра …")
 
 
 ## Общая настройка клиента (обычного и виртуального): настройки ПР №4 и подписка на сигналы.
@@ -210,6 +389,8 @@ func _attach_client() -> void:
 	client.connected.connect(func(id: int) -> void:
 		my_id = id
 		_join_deadline = -1
+		if session != null:
+			session.notify_connected()             # ПР №7: Joining -> InGame (вне поиска вызов игнорируется)
 		_enter_lobby())
 	client.rejected.connect(_on_rejected)
 	client.disconnected.connect(_on_disconnected)
@@ -246,6 +427,12 @@ func _clean_name(n: String) -> String:
 
 
 func _close_session() -> void:
+	_join_relay_at = -1
+	_join_relay = {}
+	if publisher != null:
+		publisher.stop()
+		publisher.dispose()
+		publisher = null
 	if mode == "client" and client != null:
 		client.leave()
 		net.process()
@@ -281,6 +468,12 @@ func _close_session() -> void:
 func leave_to_menu() -> void:
 	_close_session()
 	_close_lab()
+	if _via_session and session != null:             # вошли через поиск — возвращаемся к поиску (можно сразу искать и входить снова)
+		session.leave()
+		_via_session = false
+		screen = "servers"
+		ui.show_only("servers")
+		return
 	screen = "menu"
 	ui.set_menu_message("")
 	ui.show_only("menu")
@@ -299,6 +492,9 @@ func _on_rejected(status: int) -> void:
 		msg = "Нет мест или матч уже идёт."
 	elif status == Proto.WELCOME_BAD_VERSION:
 		msg = "Другая версия игрового протокола."
+	if _via_session:
+		_session_join_failed("rejected", msg)
+		return
 	_close_session()
 	screen = "menu"
 	ui.show_only("menu")
@@ -313,6 +509,11 @@ func _on_disconnected(reason: String) -> void:
 		text = "Хост завершил игру."
 	elif reason != "timeout":
 		text = "Соединение закрыто: %s" % reason
+	if _via_session and session != null:
+		if session.state == SessionService.JOINING:
+			_session_join_failed("travel_failed", text)         # сервер не ответил/отказал — назад к поиску
+			return
+		session.notify_failure("disconnected", text)          # обрыв в игре: экран «Связь потеряна», выход ведёт к поиску
 	if screen == "menu":
 		_close_session()
 		ui.set_menu_message(text)
@@ -550,6 +751,9 @@ func _refresh_lobby() -> void:
 	var info := ""
 	if mode == "host":
 		info = "Адрес для друзей: %s, порт %d.\nДля старта нужно минимум 2 игрока (до 4)." % [_local_ips(), link.local_port() if link != null else 0]
+		if publisher != null:
+			var st := {"registering": "публикуется в реестре…", "registered": "ОПУБЛИКОВАНА в реестре: друзья из других сетей найдут её в списке («Найти сервер») и войдут через реле", "failed": "не удалось опубликовать (реестр недоступен), повтор…"}
+			info += "\nИгра " + String(st.get(publisher.state, ""))
 	else:
 		info = "Ждём, пока хост начнёт игру…"
 	ui.update_lobby(entries, mode == "host", info, host != null and host.slots.size() >= 2)
@@ -618,6 +822,9 @@ func _process(dt: float) -> void:
 	frame_ms = dt * 1000.0
 	fps_smooth = lerpf(fps_smooth, 1.0 / maxf(dt, 0.0001), 0.05)
 	var now_ms := Time.get_ticks_msec()
+	if session_backend != null:
+		session_backend.poll(now_ms)       # ПР №7: аналог RunCallbacks — приём ответов реестра/Steam и тайм-ауты запросов
+		session.process(now_ms)
 	if net != null:
 		net.process()                     # приём в начале кадра: ниже задержка, чем ждать тика
 	for b in bots:
@@ -639,6 +846,10 @@ func _process(dt: float) -> void:
 		ui.net_graph.set_report(_report if show_graph else {})
 	if _result_deadline > 0 and now_ms >= _result_deadline:
 		_show_result()
+	if publisher != null:
+		publisher.process(dt, now_ms)
+	if _join_relay_at > 0 and now_ms >= _join_relay_at and my_id < 0 and mode == "client":
+		_switch_to_relay()
 	if _join_deadline > 0 and now_ms >= _join_deadline and my_id < 0:
 		_join_deadline = -1
 		_on_disconnected("no_welcome")

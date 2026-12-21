@@ -1,0 +1,5 @@
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+
+2026-12-02 19:35:14 [INFO] РЕЕСТР запущен: UDP-порт 24690, доверять ip из reg: true, TTL записи 15 с
+2026-12-02 19:35:44 [INFO] РЕЕСТР: серверов 0, { "reg": 17, "unreg": 1, "find": 13, "join": 2, "bad": 0, "rate_limited": 0, "expired": 0 }
+2026-12-02 19:36:14 [INFO] РЕЕСТР: серверов 0, { "reg": 20, "unreg": 1, "find": 24, "join": 3, "bad": 0, "rate_limited": 0, "expired": 1 }

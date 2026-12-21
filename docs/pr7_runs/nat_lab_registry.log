@@ -1,0 +1,5 @@
+Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
+
+2026-12-12 11:26:44 [INFO] РЕЕСТР запущен: UDP-порт 24690, доверять ip из reg: false, TTL записи 15 с
+2026-12-12 11:27:14 [INFO] РЕЕСТР: серверов 1, { "reg": 17, "unreg": 0, "find": 5, "join": 5, "bad": 0, "rate_limited": 0, "expired": 0 }
+tools/pr7_nat_lab.sh: line 52:  5110 Killed                  ip netns exec "$1" "$GODOT" --headless --path godot -- "${@:2}"

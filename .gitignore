@@ -29,3 +29,10 @@ reliable_server_app
 
 # ПР №6: каталог сборки run_pr6_checks.ps1
 build_pr6/
+
+# ПР №7: серверный билд, образ и журналы проверок (создаются deploy/build_server.* и run_pr7_checks.ps1)
+build_pr7/
+
+cleanup_godot_junk.ps1
+run_experiments.sh
+run_reliability_experiments.sh

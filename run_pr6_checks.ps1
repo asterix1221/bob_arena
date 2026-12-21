@@ -38,9 +38,18 @@ function Step([string]$title) { Write-Host ""; Write-Host "=== $title" -Foregrou
 function Fail([string]$msg) { Write-Host "  ПРОВАЛ: $msg" -ForegroundColor Red; $script:failures++ }
 function Ok([string]$msg) { Write-Host "  ok: $msg" -ForegroundColor Green }
 function Build([string]$name, [string[]]$files) {
+    # Аргументы g++ передаются через response-файл (@файл): так PowerShell не участвует в разборе аргументов
+    # нативной команды (на PowerShell 7.7 / Windows прямой вызов с @files давал «-E or -x required ... standard input»).
     $o = "$Out/$name$exe"
-    & $Gpp -std=c++17 -O1 @files -o $o -lcrypto @ws
-    if ($LASTEXITCODE -ne 0) { throw "сборка $name не удалась (нужен OpenSSL 3: см. описание скрипта)" }
+    $all = @("-std=c++17", "-O1") + $files + @("-o", $o, "-lcrypto") + $ws
+    $all = @($all | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $rsp = Join-Path $Out "$name.rsp"
+    [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot $rsp), (($all | ForEach-Object { '"' + ($_ -replace '\\', '/') + '"' }) -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+    & $Gpp "@$($rsp -replace '\\', '/')"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  команда: $Gpp $($all -join ' ')" -ForegroundColor Yellow
+        throw "сборка $name не удалась (нужен OpenSSL 3: см. описание скрипта)"
+    }
 }
 function Stop-Quiet($p) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
 

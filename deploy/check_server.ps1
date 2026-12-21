@@ -19,7 +19,7 @@ param(
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"      # в Windows PowerShell 5.1 Stop превращает stderr нативной программы в ошибку
 Set-Location (Join-Path $PSScriptRoot "..")
 
 if ((-not $Server) -and (-not $Registry)) { throw "Укажите -Server ip:порт (прямое подключение) или -Registry ip:порт (поиск в реестре)" }

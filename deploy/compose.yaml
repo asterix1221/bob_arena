@@ -23,6 +23,7 @@ services:
       BOB_SESSION: "${BOB_SESSION:-none}"                # none | registry | steam
       BOB_REGISTRY: "${BOB_REGISTRY:-}"                  # host:port реестра (для BOB_SESSION=registry)
       BOB_PUBLIC_IP: "${BOB_PUBLIC_IP:-}"                # публичный IP VM: за NAT/Docker сервер сам его не знает
+      BOB_RELAY: "${BOB_RELAY:-0}"                       # 1: принимать игроков ещё и через реле реестра (сервер за NAT, без проброса порта)
       BOB_ENCRYPT: "${BOB_ENCRYPT:-0}"
       BOB_MIN_PLAYERS: "${BOB_MIN_PLAYERS:-2}"
     read_only: true                                      # корневая ФС только для чтения; пишем лишь в /tmp

@@ -149,7 +149,7 @@ func t_two_apps() -> void:
 	check(absi(hs.x - b.client.state.x) < 10 * GC.SUB, "сервер и клиент согласованы: %d vs %d px" % [hs.x / GC.SUB, b.client.state.x / GC.SUB])
 	check(b.world_players().size() == 2, "клиент видит соперника (интерполяция)")
 	a.host.slots[0].state.y = 950 * GC.SUB           # хост падает — клиент побеждает
-	check(await _wait_until(func() -> bool: return b.screen == "result", 6.0), "у клиента экран итогов")
+	check(await _wait_until(func() -> bool: return b.screen == "result" and a.screen == "result", 6.0), "у клиента и у хоста экран итогов")
 	check(b.ui.result_title.text == "ПОБЕДА" and a.ui.result_title.text == "ПОРАЖЕНИЕ", "победа клиента / поражение хоста: %s / %s" % [b.ui.result_title.text, a.ui.result_title.text])
 	b.leave_to_menu()
 	check(await _wait_until(func() -> bool: return a.host.slots.size() == 1, 3.0), "хост увидел выход клиента")

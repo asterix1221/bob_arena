@@ -3,7 +3,7 @@ extends RefCounted
 ## ПР №7: настройки выделенного сервера. Источники по приоритету: аргументы командной строки (после --) > переменные
 ## окружения BOB_* (так их передаёт compose.yaml) > значения по умолчанию.
 ##   --port=24680 --name="Bob Arena DS" --min-players=2 --lobby-wait=8 --result-wait=8 --encrypt=1
-##   --session=none|registry|steam --registry=host:port --public-ip=1.2.3.4 --alive-file=/tmp/bob_alive --stop-file=/tmp/bob_stop
+##   --session=none|registry|steam --registry=host:port --relay=1 --public-ip=1.2.3.4 --alive-file=/tmp/bob_alive --stop-file=/tmp/bob_stop
 ##   --quit-after=60 (штатно остановиться через N секунд — для проверок) --seed=N
 
 const SESSIONS := ["none", "registry", "steam"]
@@ -18,6 +18,7 @@ var encrypt := false
 var session := "none"
 var registry := ""
 var public_ip := ""
+var relay := false                      # true: принимать игроков и через реле реестра (сервер за NAT / без проброса порта)
 var alive_file := ""
 var stop_file := ""
 var status_every_s := 30.0
@@ -36,6 +37,7 @@ static func from_sources(args: Dictionary, env: Callable = Callable()) -> Server
 	c.session = str(_pick(args, env, "session", "BOB_SESSION", c.session))
 	c.registry = str(_pick(args, env, "registry", "BOB_REGISTRY", ""))
 	c.public_ip = str(_pick(args, env, "public-ip", "BOB_PUBLIC_IP", ""))
+	c.relay = str(_pick(args, env, "relay", "BOB_RELAY", "0")) not in ["0", "", "false"]
 	c.alive_file = str(_pick(args, env, "alive-file", "BOB_ALIVE_FILE", ""))
 	c.stop_file = str(_pick(args, env, "stop-file", "BOB_STOP_FILE", ""))
 	c.status_every_s = float(_pick(args, env, "status-every", "BOB_STATUS_EVERY", str(c.status_every_s)))
@@ -67,6 +69,8 @@ func validate() -> Array[String]:
 		errs.append("session = «%s»: допустимо none, registry, steam" % session)
 	if session == "registry" and SessionKeys.parse_connect_string(registry).is_empty():
 		errs.append("session=registry требует --registry=host:port (получено «%s»)" % registry)
+	if relay and session != "registry":
+		errs.append("--relay работает через реестр: нужен --session=registry --registry=host:port")
 	if public_ip != "" and not public_ip.is_valid_ip_address():
 		errs.append("public-ip «%s» — не IP-адрес" % public_ip)
 	return errs

@@ -25,7 +25,7 @@ Dedicated Server → процесс `--dedicated` без окна и без ло
 ## 2. Сборка серверного билда
 
 ```powershell
-# Windows (PowerShell 7), из корня репозитория; Godot 4.7.2 (лучше *_console.exe)
+# Windows (PowerShell 5.1 или 7), из корня репозитория; Godot 4.7.2 (лучше *_console.exe)
 .\deploy\build_server.ps1 -Godot "C:\Godot\Godot_v4.7.2-stable_win64_console.exe"
 ```
 ```bash
@@ -52,6 +52,7 @@ GODOT=/путь/к/godot ./deploy/build_server.sh
 | `--session` | `BOB_SESSION` | none | `none`, `registry`, `steam` |
 | `--registry` | `BOB_REGISTRY` | — | `host:port` реестра |
 | `--public-ip` | `BOB_PUBLIC_IP` | — | адрес для клиентов (за NAT/Docker сервер его не знает; реестр принимает его только с `--trust-ip=1`) |
+| `--relay` | `BOB_RELAY` | 0 | 1: принимать игроков и через реле реестра (сервер за NAT); подробности — `Network_Troubleshooting.md` |
 | `--encrypt` | `BOB_ENCRYPT` | 0 | шифрование ПР №6 (клиент включит его сам по метаданным сессии) |
 | `--stop-file`, `--alive-file` | `BOB_STOP_FILE`, `BOB_ALIVE_FILE` | — | штатная остановка / «жив» для healthcheck. **Пути только абсолютные**: Godot при `--path` меняет текущий каталог |
 

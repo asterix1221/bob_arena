@@ -21,7 +21,8 @@ const STOP_GRACE_MS := 1500             # сколько ждём подтвер
 const STOP_FLUSH_MS := 250              # минимум: дать уйти LEAVE клиентам
 
 var cfg: ServerConfig
-var link: UdpLink
+var link: Link
+var udp: UdpLink
 var net: NetNode
 var host: GameHost
 var backend: SessionBackend = null
@@ -55,12 +56,18 @@ func start(config: ServerConfig) -> bool:
 		for e in errs:
 			_log("ERROR", "настройки: %s" % e)
 		return false
-	link = UdpLink.new(1)
-	var err := link.listen(cfg.port)
+	udp = UdpLink.new(1)
+	var err := udp.listen(cfg.port)
 	if err != OK:
 		_log("ERROR", "не удалось открыть UDP-порт %d (ошибка %d): порт занят?" % [cfg.port, err])
-		link = null
+		udp = null
 		return false
+	link = udp
+	_make_backend()
+	if cfg.relay and backend is RegistryBackend and backend.is_available():
+		# Реле: хост привязывается к реестру по ключу и секрету сессии; игроки за NAT приходят через реестр, остальные — напрямую.
+		var rb: RegistryBackend = backend
+		link = MultiLink.new(udp, RelayLink.for_host(rb.registry_ip, rb.registry_port, rb.session_key, rb.session_secret))
 	net = NetNode.new(link)
 	net.encryption = cfg.encrypt
 	host = GameHost.new(net, cfg.rng_seed if cfg.rng_seed > 0 else randi())
@@ -69,11 +76,12 @@ func start(config: ServerConfig) -> bool:
 	host.event.connect(_on_event)
 	if is_inside_tree():
 		get_tree().set_auto_accept_quit(false)      # закрытие окна/запрос выхода обрабатываем сами (штатная остановка)
-	_log("INFO", "СТАРТ: выделенный сервер «%s», UDP-порт %d, карта %s, режим %s, сборка %s, шифрование %s, сессия: %s, игроков %d..%d" % [
+	_log("INFO", "СТАРТ: выделенный сервер «%s», UDP-порт %d, карта %s, режим %s, сборка %s, шифрование %s, сессия: %s%s, игроков %d..%d" % [
 		cfg.server_name, cfg.port, SessionKeys.DEFAULT_MAP, SessionKeys.DEFAULT_MODE, SessionKeys.build_id(),
-		"вкл" if cfg.encrypt else "выкл", cfg.session, cfg.min_players, cfg.max_players])
+		"вкл" if cfg.encrypt else "выкл", cfg.session, " + реле" if cfg.relay else "", cfg.min_players, cfg.max_players])
 	_log("INFO", "локального игрока нет: все игроки подключаются как удалённые клиенты (Dedicated Server)")
-	_make_backend()
+	if backend != null and backend.is_available():
+		_register()
 	_started = true
 	_touch_alive()
 	return true
@@ -93,8 +101,6 @@ func _make_backend() -> void:
 	if not backend.is_available():
 		_log("ERROR", "сессии (%s) недоступны: %s — сервер работает без публикации, игроки подключаются по адресу" % [cfg.session, backend.unavailable_reason()])
 		session_state = "failed"
-		return
-	_register()
 
 
 func _register() -> void:
@@ -107,7 +113,7 @@ func _register() -> void:
 
 
 func _info() -> Dictionary:
-	return SessionKeys.make_info(cfg.server_name, cfg.port, host.slots.size(), cfg.max_players, host.phase, cfg.encrypt)
+	return SessionKeys.make_info(cfg.server_name, cfg.port, host.slots.size(), cfg.max_players, host.phase, cfg.encrypt, cfg.relay)
 
 
 func _on_create_completed(rid: int, ok: bool, session_id: String) -> void:

@@ -12,6 +12,12 @@ const REQUEST_TIMEOUT_MS := 4000        # собственный предел б
 var public_ip := ""                     # сервер: ip для клиентов (за NAT/Docker); реестр берёт его, если запущен с --trust-ip
 var stale_replies := 0                  # ответы на отменённые/неизвестные запросы (игнорируются)
 
+## Для реле (RelayLink): ключ сессии известен заранее, секрет подтверждает, что реле-привязку делает владелец записи, а не посторонний.
+var session_key := ""
+var session_secret := ""
+var registry_ip := ""
+var registry_port := 0
+
 var _sock := PacketPeerUDP.new()
 var _ok := false
 var _reason := ""
@@ -22,16 +28,22 @@ var _last_hb_ms := 0
 var _pending := {}                      # rid -> {kind, deadline, next_retry, data(PackedByteArray)}
 
 
-func _init(registry_host: String, registry_port: int, reported_ip: String = "") -> void:
+func _init(registry_host: String, registry_port_arg: int, reported_ip: String = "") -> void:
 	backend_name = "registry"
 	public_ip = reported_ip
+	var crypto := Crypto.new()
+	session_key = crypto.generate_random_bytes(8).hex_encode()
+	session_secret = crypto.generate_random_bytes(12).hex_encode()
+	_key = session_key
+	registry_port = registry_port_arg
 	var ip := registry_host if registry_host.is_valid_ip_address() else IP.resolve_hostname(registry_host, IP.TYPE_IPV4)
 	if ip == "":
 		_reason = "не удалось разрешить имя реестра «%s»" % registry_host
 		return
-	var err := _sock.connect_to_host(ip, registry_port)
+	registry_ip = ip
+	var err := _sock.connect_to_host(ip, registry_port_arg)
 	if err != OK:
-		_reason = "не удалось открыть сокет к реестру %s:%d (ошибка %d)" % [ip, registry_port, err]
+		_reason = "не удалось открыть сокет к реестру %s:%d (ошибка %d)" % [ip, registry_port_arg, err]
 		return
 	_ok = true
 
@@ -135,7 +147,7 @@ func _queue(kind: String, payload: Dictionary, timeout_ms: int = REQUEST_TIMEOUT
 
 
 func _reg_payload() -> Dictionary:
-	var p := {"t": "reg", "key": _key, "name": str(_info.get("name", "")), "port": int(_info.get("port", 0)), "meta": _info.get("meta", {})}
+	var p := {"t": "reg", "key": _key, "secret": session_secret, "name": str(_info.get("name", "")), "port": int(_info.get("port", 0)), "meta": _info.get("meta", {})}
 	if public_ip != "":
 		p["ip"] = public_ip
 	return p
@@ -151,8 +163,6 @@ func create_session(info: Dictionary) -> int:
 	if not _ok or int(info.get("port", 0)) <= 0:
 		return -1
 	_info = info.duplicate(true)
-	if _key == "":
-		_key = Crypto.new().generate_random_bytes(8).hex_encode()
 	return _queue("create", _reg_payload())
 
 

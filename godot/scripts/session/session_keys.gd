@@ -12,6 +12,7 @@ const MAX_PLAYERS := "MAX_PLAYERS"
 const PLAYERS := "PLAYERS"             # текущее число игроков (обновляется сервером каждые несколько секунд)
 const PHASE := "PHASE"                 # lobby | countdown | playing | ended: войти можно только в lobby (так устроен GameHost)
 const ENCRYPT := "ENCRYPT"             # "1" — сервер требует шифрование ПР №6, клиент включит его сам
+const RELAY := "RELAY"                 # "1" — к серверу можно подключиться и ЧЕРЕЗ РЕЛЕ реестра (хост за NAT; клиент пробует прямое, потом реле)
 const SERVER_NAME := "SERVER_NAME"
 
 const DEFAULT_PROJECT_TAG := "BobArena_IKBO-22-23"
@@ -30,7 +31,7 @@ static func phase_name(phase: int) -> String:
 
 
 ## Описание сессии для публикации сервером.
-static func make_info(server_name: String, port: int, players: int, max_players: int, phase: int, encrypt: bool) -> Dictionary:
+static func make_info(server_name: String, port: int, players: int, max_players: int, phase: int, encrypt: bool, relay: bool = false) -> Dictionary:
 	return {
 		"name": server_name,
 		"port": port,
@@ -43,6 +44,7 @@ static func make_info(server_name: String, port: int, players: int, max_players:
 			PLAYERS: str(players),
 			PHASE: phase_name(phase),
 			ENCRYPT: "1" if encrypt else "0",
+			RELAY: "1" if relay else "0",
 			SERVER_NAME: server_name,
 		},
 	}

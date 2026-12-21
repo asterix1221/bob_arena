@@ -14,6 +14,7 @@ rm -f "$STOP_FILE" "$BOB_ALIVE_FILE"
 # stdbuf -oL: Godot при выводе не в терминал буферизует stdout блоками, и `docker logs` оставался бы пустым до выхода процесса.
 stdbuf -oL ./BobArenaServer.x86_64 --headless -- "$@" &
 pid=$!
+echo "$pid" > /tmp/bob.pid       # pid сервера: по нему проверка аварии (docker exec ... kill -9) обходится без сложных кавычек
 
 term() {
     echo "entrypoint: получен сигнал остановки, прошу сервер завершиться штатно"

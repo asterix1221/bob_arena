@@ -4,7 +4,7 @@ extends Node
 ##   --probe=ip:port          зайти, убедиться, что сервер отвечает как ИГРОВОЙ (Hello -> Welcome -> состав), выйти; код 0/1
 ##   --player=ip:port         зайти и играть ботом (BotBrain) --seconds=N (по умолчанию 10), выйти; --leave-after=S — выйти раньше
 ##   --player-find=host:port  то же, но сервер ищется в РЕЕСТРЕ и входит через SessionService (Idle->Searching->...->InGame)
-## Общие: --name=Имя --encrypt=1. Итоговая строка начинается с PROBE или PLAYER; код возврата 0 — успех.
+## Общие: --name=Имя --encrypt=1. Для --player-find: --relay-only=1 (идти только через реле реестра), --direct-only=1 (без отката на реле). Итоговая строка начинается с PROBE или PLAYER; код возврата 0 — успех.
 ## Проверка «игровым подключением» (а не ping/TCP) — требование задания: UDP-порт без игрового ответа ничего не доказывает.
 
 enum Mode { PROBE, PLAY, FIND }
@@ -21,7 +21,7 @@ var exit_code := -1                     # -1 — ещё работает
 var summary := ""
 var log_lines: Array[String] = []
 
-var link: UdpLink
+var link: Link
 var net: NetNode
 var client: GameClient
 var brain := BotBrain.new()
@@ -38,6 +38,11 @@ var _last_phase := -1
 var _server_left := false
 var _fail_reason := ""
 var _session_error := ""
+var _relay := {}                        # {host, port, key}: реле реестра для текущего входа
+var _relay_only := false
+var _direct_only := false
+var _relay_switch_at := -1.0            # момент (по _t), когда прямую попытку заменяем реле
+var path := "прямой UDP"                # фактический путь соединения — попадает в итоговую строку
 
 
 func start(args: Dictionary) -> bool:
@@ -45,6 +50,8 @@ func start(args: Dictionary) -> bool:
 	encrypt = String(args.get("encrypt", "0")) not in ["0", "", "false"]
 	play_seconds = float(args.get("seconds", 10))
 	leave_after = float(args.get("leave-after", -1))
+	_relay_only = String(args.get("relay-only", "0")) not in ["0", "", "false"]
+	_direct_only = String(args.get("direct-only", "0")) not in ["0", "", "false"]
 	if args.has("probe"):
 		mode = Mode.PROBE
 		return _parse_target(String(args["probe"]))
@@ -62,6 +69,11 @@ func start(args: Dictionary) -> bool:
 		session.state_changed.connect(func(s: int, text: String) -> void: _log("INFO", "сессия: %s — %s" % [SessionService.NAMES[s], text]))
 		session.travel_requested.connect(func(ip: String, port: int, r: Dictionary) -> void:
 			_log("INFO", "строка подключения получена: %s:%d (сервер «%s»)" % [ip, port, r.get("name", "?")])
+			var relay_ok := str(r.get("meta", {}).get(SessionKeys.RELAY, "0")) == "1" and not _direct_only
+			_relay = {"host": registry.registry_ip, "port": registry.registry_port, "key": str(r.get("id", ""))} if relay_ok else {}
+			if _relay_only and _relay.is_empty():
+				_finish(1, "--relay-only: сервер не допускает реле (метаданные RELAY != 1)")
+				return
 			_connect(ip, port, str(r.get("meta", {}).get(SessionKeys.ENCRYPT, "0")) == "1"))
 		_stage = "find"
 		return true
@@ -80,12 +92,43 @@ func _parse_target(s: String) -> bool:
 func _connect(ip: String, port: int, use_encryption: bool) -> void:
 	target_ip = ip
 	target_port = port
-	link = UdpLink.new(1)
-	if link.connect_to(ip, port) != OK:
+	encrypt = use_encryption or encrypt
+	if _relay_only:
+		_start_relay()
+		return
+	var udp := UdpLink.new(7)
+	if udp.connect_to(ip, port) != OK:
 		_finish(1, "не удалось создать сокет")
 		return
-	net = NetNode.new(link)
-	net.encryption = use_encryption or encrypt
+	link = udp
+	if not _relay.is_empty():
+		_relay_switch_at = DIRECT_TRY_S
+	_attach(link)
+	_log("INFO", "подключение к %s:%d …" % [ip, port])
+
+
+const DIRECT_TRY_S := 2.5
+
+
+## Прямая попытка не ответила за DIRECT_TRY_S: тот же вход, но каналом через реле реестра (хост за NAT).
+func _start_relay() -> void:
+	_relay_switch_at = -1.0
+	if link != null:
+		link.close()
+	var rl := RelayLink.for_client(String(_relay["host"]), int(_relay["port"]), String(_relay["key"]))
+	if not rl.is_open:
+		_finish(1, "не удалось открыть канал к реле реестра")
+		return
+	link = rl
+	path = "реле реестра"
+	_log("INFO", "прямое подключение не ответило — вход через реле реестра %s:%d" % [_relay["host"], _relay["port"]])
+	_attach(link)
+	_t = 0.0
+
+
+func _attach(l: Link) -> void:
+	net = NetNode.new(l)
+	net.encryption = encrypt
 	net.add_peer(1)
 	client = GameClient.new(net, 1)
 	client.connected.connect(_on_connected)
@@ -98,7 +141,6 @@ func _connect(ip: String, port: int, use_encryption: bool) -> void:
 	client.join(player_name, 1)
 	_stage = "connect"
 	_t = 0.0
-	_log("INFO", "подключение к %s:%d …" % [ip, port])
 
 
 func _on_connected(id: int) -> void:
@@ -141,7 +183,9 @@ func _process(dt: float) -> void:
 		return
 	net.process()
 	if _stage == "connect":
-		if _t > 6.0:
+		if _relay_switch_at > 0.0 and _t >= _relay_switch_at:
+			_start_relay()
+		elif _t > 6.0:
 			_fail("сервер не ответил за 6 с")
 		return
 	if _stage == "probe_wait":
@@ -199,7 +243,7 @@ func _finish(code: int, text: String) -> void:
 	_stage = "done"
 	exit_code = code
 	var tag := "PROBE" if mode == Mode.PROBE else "PLAYER"
-	summary = "%s %s: %s" % [tag, "OK" if code == 0 else "FAIL", text]
+	summary = "%s %s: %s [путь: %s]" % [tag, "OK" if code == 0 else "FAIL", text, path]
 	if client != null and client.my_id >= 0:
 		summary += " | id=%d снимков=%d" % [client.my_id, client.snapshots_in]
 	_log("INFO", summary)

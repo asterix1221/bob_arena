@@ -25,6 +25,7 @@ signal repl_measure_requested
 signal servers_open_requested                    # ПР №7: открыть экран поиска серверов
 signal servers_search_requested(source: String, registry_addr: String)   # source: "registry" | "steam"
 signal servers_join_requested(index: int)
+signal servers_host_requested(player_name: String, color: int, registry_addr: String)   # создать игру и опубликовать её в реестре (с реле)
 signal servers_back_requested
 
 const NET_PRESETS := ["Без эмуляции", "100 мс, без потерь", "175±25 мс, 4% потерь"]
@@ -44,6 +45,7 @@ var servers_source_opt: OptionButton
 var servers_addr_edit: LineEdit
 var servers_find_btn: Button
 var servers_join_btn: Button
+var servers_host_btn: Button
 var countdown_label: Label
 var net_graph: NetGraph
 var enc_opt: OptionButton                 # ПР №6: выбор шифрования в меню
@@ -379,7 +381,9 @@ func _build_servers(root: Control) -> void:
 	servers_addr_edit.placeholder_text = "адрес реестра host:port"
 	servers_addr_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	src.add_child(servers_addr_edit)
-	servers_source_opt.item_selected.connect(func(i: int) -> void: servers_addr_edit.visible = i == 0)
+	servers_source_opt.item_selected.connect(func(i: int) -> void:
+		servers_addr_edit.visible = i == 0
+		servers_host_btn.visible = i == 0)
 	vb.add_child(src)
 	servers_status = _label("Нажмите «Найти».", 15, Color(0.75, 0.8, 0.9))
 	servers_status.autowrap_mode = TextServer.AUTOWRAP_WORD
@@ -409,7 +413,10 @@ func _build_servers(root: Control) -> void:
 	back.pressed.connect(func() -> void: servers_back_requested.emit())
 	row.add_child(back)
 	vb.add_child(row)
-	var note := _label("Строка вида: название — карта/режим — игроки — фаза. Серверы с идущим матчем или без мест недоступны для входа.\nПрямое подключение по IP (диагностика) — в главном меню.", 12, Color(0.65, 0.7, 0.8))
+	servers_host_btn = _button("Создать игру и опубликовать (друзья из других сетей)", Color("6a4aa8"))
+	servers_host_btn.pressed.connect(func() -> void: servers_host_requested.emit(name_edit.text, selected_color, servers_addr_edit.text.strip_edges()))
+	vb.add_child(servers_host_btn)
+	var note := _label("Строка вида: название — карта/режим — игроки — фаза. Серверы с идущим матчем или без мест недоступны для входа.\nЕсли прямое соединение не получается (хост за домашним роутером), вход идёт через реле реестра автоматически.\nПрямое подключение по IP (диагностика) — в главном меню.", 12, Color(0.65, 0.7, 0.8))
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD
 	vb.add_child(note)
 

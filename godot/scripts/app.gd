@@ -17,7 +17,7 @@ var ui: GameUI
 var view: ArenaView
 var screen := "menu"
 var mode := ""                      # "", "host", "client"
-var link: UdpLink
+var link: Link
 var vhub: LoopHub = null            # виртуальный сеанс (start_virtual): хаб, хост и ссылки
 var vhost: GameHost = null
 var vhost_link: LoopLink = null
@@ -61,6 +61,13 @@ var _hist_timer := 0.0
 var _report := {}
 var _result_deadline := -1
 var _join_deadline := -1
+## ПР №7: связь из разных сетей. Прямое подключение пробуем DIRECT_TRY_MS, затем (если сессия допускает) идём через реле реестра.
+const DIRECT_TRY_MS := 2500
+var _join_relay := {}                # {host, port, key} реле реестра для текущего входа, пусто — реле нет
+var _join_relay_at := -1             # когда переключаться на реле (мс), -1 — не ждём
+var _join_name := ""
+var _join_color := 0
+var publisher: SessionPublisher = null   # хост опубликован в реестре (Listen Server + реле)
 var _countdown_hide_at := 0
 var _args := {}
 var _shots: Node = null
@@ -86,6 +93,7 @@ func _ready() -> void:
 		_via_session = false                       # прямое подключение по IP — диагностический путь, не поиск
 		start_join(n, c, ip, p))
 	ui.servers_open_requested.connect(_open_servers)
+	ui.servers_host_requested.connect(func(n: String, c: int, reg: String) -> void: start_host(n, c, DEFAULT_PORT, false, reg))
 	ui.servers_search_requested.connect(_on_servers_search)
 	ui.servers_join_requested.connect(func(i: int) -> void:
 		if session != null:
@@ -189,14 +197,27 @@ func _free_port() -> int:
 	return DEFAULT_PORT + 1 + randi() % 300
 
 
-func start_host(player_name: String, color: int, port: int, with_bot: bool) -> void:
+func start_host(player_name: String, color: int, port: int, with_bot: bool, registry_addr: String = "") -> void:
 	_close_session()
-	link = UdpLink.new(1)
-	var err := link.listen(port)
+	var udp := UdpLink.new(1)
+	var err := udp.listen(port)
 	if err != OK:
 		ui.set_menu_message("Не удалось открыть порт %d (ошибка %d). Он занят?" % [port, err])
-		link = null
 		return
+	link = udp
+	var reg_backend: RegistryBackend = null
+	if registry_addr != "":
+		# Публикация в реестре + реле: игроки из других сетей (за NAT) войдут через реестр, свои — напрямую.
+		var hp := SessionKeys.parse_connect_string(registry_addr)
+		if hp.is_empty():
+			ui.set_menu_message("Неверный адрес реестра «%s» (нужен host:port)." % registry_addr)
+		else:
+			reg_backend = RegistryBackend.new(String(hp[0]), int(hp[1]))
+			if reg_backend.is_available():
+				link = MultiLink.new(udp, RelayLink.for_host(reg_backend.registry_ip, reg_backend.registry_port, reg_backend.session_key, reg_backend.session_secret))
+			else:
+				ui.set_menu_message("Реестр недоступен: %s. Игра создана без публикации." % reg_backend.unavailable_reason())
+				reg_backend = null
 	_apply_emulation(link)
 	net = NetNode.new(link)
 	net.encryption = encryption
@@ -209,6 +230,13 @@ func start_host(player_name: String, color: int, port: int, with_bot: bool) -> v
 	mode = "host"
 	if with_bot:
 		_spawn_bot(port, (color + 1) % GC.COLORS.size())
+	if reg_backend != null:
+		publisher = SessionPublisher.new(reg_backend, func() -> Dictionary:
+			return SessionKeys.make_info("%s (хост)" % _clean_name(player_name), port, host.slots.size() if host != null else 0, GC.MAX_PLAYERS, host.phase if host != null else GC.PHASE_LOBBY, encryption, true))
+		publisher.state_changed.connect(func(_s: String) -> void: _refresh_lobby())
+		host.roster_changed.connect(publisher.notify_changed)
+		host.phase_changed.connect(func(_p: int) -> void: publisher.notify_changed())
+		publisher.start()
 	_enter_lobby()
 
 
@@ -284,7 +312,11 @@ func _on_servers_search(source: String, addr: String) -> void:
 func _on_session_travel(ip: String, port: int, result: Dictionary) -> void:
 	encryption = str(result.get("meta", {}).get(SessionKeys.ENCRYPT, "0")) == "1"
 	ui.enc_opt.select(1 if encryption else 0)
-	start_join(ui.name_edit.text, ui.selected_color, ip, port)
+	var relay := {}
+	if str(result.get("meta", {}).get(SessionKeys.RELAY, "0")) == "1" and session_backend is RegistryBackend:
+		var rb: RegistryBackend = session_backend
+		relay = {"host": rb.registry_ip, "port": rb.registry_port, "key": str(result.get("id", ""))}
+	start_join(ui.name_edit.text, ui.selected_color, ip, port, relay)
 	_via_session = true
 
 
@@ -298,14 +330,14 @@ func _session_join_failed(code: String, text: String) -> void:
 	ui.show_only("servers")
 
 
-func start_join(player_name: String, color: int, ip: String, port: int) -> void:
+func start_join(player_name: String, color: int, ip: String, port: int, relay: Dictionary = {}) -> void:
 	_close_session()
-	link = UdpLink.new(1)
-	var err := link.connect_to(ip, port)
+	var udp := UdpLink.new(1)
+	var err := udp.connect_to(ip, port)
 	if err != OK:
 		ui.set_menu_message("Не удалось создать сокет (ошибка %d)." % err)
-		link = null
 		return
+	link = udp
 	_apply_emulation(link)
 	net = NetNode.new(link)
 	net.encryption = encryption
@@ -314,8 +346,40 @@ func start_join(player_name: String, color: int, ip: String, port: int) -> void:
 	_attach_client()
 	mode = "client"
 	client.join(_clean_name(player_name), color)
-	_join_deadline = Time.get_ticks_msec() + 5000
-	ui.set_menu_message("Подключение к %s:%d …" % [ip, port])
+	_join_name = player_name
+	_join_color = color
+	_join_relay = relay
+	var now := Time.get_ticks_msec()
+	if relay.is_empty():
+		_join_relay_at = -1
+		_join_deadline = now + 5000
+		ui.set_menu_message("Подключение к %s:%d …" % [ip, port])
+	else:
+		_join_relay_at = now + DIRECT_TRY_MS          # прямое не ответило за DIRECT_TRY_MS — переключаемся на реле
+		_join_deadline = now + DIRECT_TRY_MS + 6000
+		ui.set_menu_message("Подключение к %s:%d (при неудаче — через реле реестра) …" % [ip, port])
+
+
+## Прямое соединение не установилось (типичная причина — NAT хоста): повторяем вход через реле реестра. Игровой протокол и шифрование
+## те же, меняется только канал под NetNode.
+func _switch_to_relay() -> void:
+	var relay := _join_relay
+	_join_relay_at = -1
+	if link != null:
+		link.close()
+	var rl := RelayLink.for_client(String(relay["host"]), int(relay["port"]), String(relay["key"]))
+	if not rl.is_open:
+		_on_disconnected("no_welcome")
+		return
+	link = rl
+	_apply_emulation(link)
+	net = NetNode.new(link)
+	net.encryption = encryption
+	net.add_peer(1)
+	client = GameClient.new(net, 1)
+	_attach_client()
+	client.join(_clean_name(_join_name), _join_color)
+	ui.set_menu_message("Прямое подключение не удалось — подключаюсь через реле реестра …")
 
 
 ## Общая настройка клиента (обычного и виртуального): настройки ПР №4 и подписка на сигналы.
@@ -363,6 +427,12 @@ func _clean_name(n: String) -> String:
 
 
 func _close_session() -> void:
+	_join_relay_at = -1
+	_join_relay = {}
+	if publisher != null:
+		publisher.stop()
+		publisher.dispose()
+		publisher = null
 	if mode == "client" and client != null:
 		client.leave()
 		net.process()
@@ -681,6 +751,9 @@ func _refresh_lobby() -> void:
 	var info := ""
 	if mode == "host":
 		info = "Адрес для друзей: %s, порт %d.\nДля старта нужно минимум 2 игрока (до 4)." % [_local_ips(), link.local_port() if link != null else 0]
+		if publisher != null:
+			var st := {"registering": "публикуется в реестре…", "registered": "ОПУБЛИКОВАНА в реестре: друзья из других сетей найдут её в списке («Найти сервер») и войдут через реле", "failed": "не удалось опубликовать (реестр недоступен), повтор…"}
+			info += "\nИгра " + String(st.get(publisher.state, ""))
 	else:
 		info = "Ждём, пока хост начнёт игру…"
 	ui.update_lobby(entries, mode == "host", info, host != null and host.slots.size() >= 2)
@@ -773,6 +846,10 @@ func _process(dt: float) -> void:
 		ui.net_graph.set_report(_report if show_graph else {})
 	if _result_deadline > 0 and now_ms >= _result_deadline:
 		_show_result()
+	if publisher != null:
+		publisher.process(dt, now_ms)
+	if _join_relay_at > 0 and now_ms >= _join_relay_at and my_id < 0 and mode == "client":
+		_switch_to_relay()
 	if _join_deadline > 0 and now_ms >= _join_deadline and my_id < 0:
 		_join_deadline = -1
 		_on_disconnected("no_welcome")
